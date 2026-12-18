@@ -5,11 +5,11 @@ using SimpleExcelParser.Benchmark;
 
 var benchmarkClass = new BenchmarkClass();
 benchmarkClass.GlobalSetup();
-benchmarkClass.ParseRows();
+benchmarkClass.ParseRowsByExcelDataReader();
 benchmarkClass.GlobalCleanup();
 
 #else
 
-BenchmarkRunner.Run<BenchmarkClass>();
+BenchmarkRunner.Run<BenchmarkClass>(args: args);
 
 #endif

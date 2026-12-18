@@ -1,3 +1,4 @@
+using System.Globalization;
 using FluentAssertions;
 using SimpleExcelParser.TestBase;
 
@@ -14,6 +15,21 @@ public class SimpleExcelParserTests
 		rowsFromFile.Length.Should().Be(122);
 
 		rowsFromFile.Take(2).Should().ContainInOrder(ExpectedData);
+	}
+
+	[Fact]
+	public void CellConversionsFromStringsAndFractions()
+	{
+		var p = CultureInfo.InvariantCulture;
+
+		ExcelParser.ReadNumber<int>("13", p).Should().Be(13);
+		ExcelParser.ReadNumber<float>(28.8, p).Should().Be(28.8f);
+		ExcelParser.ReadDecimal(31.1, p).Should().Be(31.1m);
+		ExcelParser.ReadBoolean("YES", p).Should().BeTrue();
+		ExcelParser.ReadBoolean("no", p).Should().BeFalse();
+		ExcelParser.ReadDateTime("2022-01-01 07:12:00", p).Should().Be(new DateTime(2022, 1, 1, 7, 12, 0));
+		ExcelParser.ReadTimeSpan("12/30/1899 15:16:00", p).Should().Be(new TimeSpan(15, 16, 0));
+		Assert.Throws<FormatException>(() => ExcelParser.ReadNumber<int>(13.5, p));
 	}
 
 	private static readonly TestDataRow[] ExpectedData = new TestDataRow[]

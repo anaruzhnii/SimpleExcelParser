@@ -1,12 +1,7 @@
-﻿namespace SimpleExcelParser.Attributes;
+namespace SimpleExcelParser.Attributes;
 
 [AttributeUsage(AttributeTargets.Field)]
-public class ExcelRowNameAttribute : Attribute
+public sealed class ExcelRowNameAttribute(string name) : Attribute
 {
-	public ExcelRowNameAttribute(string name)
-	{
-		ExcelRowName = name;
-	}
-
-	public string ExcelRowName { get; }
+	public string ExcelRowName { get; } = name;
 }

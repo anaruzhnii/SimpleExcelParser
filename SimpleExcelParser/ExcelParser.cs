@@ -1,20 +1,25 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
+using System.Linq.Expressions;
+using System.Numerics;
 using System.Reflection;
 using System.Text;
 using ExcelDataReader;
+using SimpleExcelParser.Attributes;
 using SimpleExcelParser.Extensions;
 
 namespace SimpleExcelParser;
 
 public static class ExcelParser
 {
-	private static readonly HashSet<string> BoolTrueValues = new()
+	private static readonly HashSet<string> BoolTrueValues = new(StringComparer.OrdinalIgnoreCase)
 	{
 		"y",
 		"yes",
 		"1"
 	};
+
+	static ExcelParser() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
 	public static IEnumerable<TData> Parse<TData>(
 		string filePath,
@@ -23,12 +28,9 @@ public static class ExcelParser
 		IFormatProvider? formatProvider = null)
 		where TData : new()
 	{
-		Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+		using var stream = File.OpenRead(filePath);
 
-		using var stream = File.Open(filePath, FileMode.Open, FileAccess.Read);
-		using var reader = ExcelReaderFactory.CreateReader(stream, excelReaderConfiguration);
-
-		foreach (var row in ParseInternal<TData>(reader, sheetName, formatProvider ?? CultureInfo.InvariantCulture))
+		foreach (var row in Parse<TData>(stream, sheetName, excelReaderConfiguration, formatProvider))
 		{
 			yield return row;
 		}
@@ -41,19 +43,10 @@ public static class ExcelParser
 		IFormatProvider? formatProvider = null)
 		where TData : new()
 	{
-		Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+		formatProvider ??= CultureInfo.InvariantCulture;
 
 		using var reader = ExcelReaderFactory.CreateReader(stream, excelReaderConfiguration);
 
-		foreach (var row in ParseInternal<TData>(reader, sheetName, formatProvider ?? CultureInfo.InvariantCulture))
-		{
-			yield return row;
-		}
-	}
-
-	private static IEnumerable<TData> ParseInternal<TData>(IExcelDataReader reader, string sheetName, IFormatProvider formatProvider)
-		where TData : new()
-	{
 		while (reader.Name != sheetName)
 		{
 			if (!reader.NextResult())
@@ -62,195 +55,226 @@ public static class ExcelParser
 			}
 		}
 
-		var headerRowExists = reader.Read();
-		if (!headerRowExists)
+		if (!reader.Read())
 		{
 			throw new Exception("The file is empty");
 		}
 
-		var headerMap = MapHeader<TData>(reader);
+		var columns = MapHeader<TData>(reader);
 
 		while (reader.Read())
 		{
-			if (!IsDataInRow(reader, headerMap.Values))
+			if (TryParseRow(reader, columns, formatProvider, out TData row))
 			{
-				continue;
+				yield return row;
 			}
-
-			var parsedRow = ParseRow<TData>(reader, headerMap, formatProvider);
-			yield return parsedRow;
 		}
 	}
 
-	private static Dictionary<FieldInfo, int> MapHeader<TData>(IExcelDataReader dataReader)
+	// columns[i] is the sheet column of Map<TData>.Fields[i], or -1 when the sheet has no such header.
+	private static int[] MapHeader<TData>(IExcelDataReader dataReader)
 	{
-		var fields = typeof(TData).GetFields();
-		var tdataRowNames = new Dictionary<string, FieldInfo>(fields.Length);
+		var columns = new int[Map<TData>.Fields.Length];
+		Array.Fill(columns, -1);
 
-		foreach (var field in fields)
-		{
-			var rowName = field.GetRowName().PrepareString();
-
-			if (!string.IsNullOrEmpty(rowName))
-			{
-				tdataRowNames.Add(rowName, field);
-			}
-		}
-
-		var fieldsMap = new Dictionary<FieldInfo, int>(tdataRowNames.Count);
-
-		for (int columnIndex = 0; columnIndex < dataReader.FieldCount; columnIndex++)
+		for (var columnIndex = 0; columnIndex < dataReader.FieldCount; columnIndex++)
 		{
 			var header = dataReader.GetString(columnIndex).PrepareString();
 
-			if (!string.IsNullOrEmpty(header) && tdataRowNames.ContainsKey(header))
+			if (header.Length > 0 && Map<TData>.Index.TryGetValue(header, out var fieldIndex))
 			{
-				fieldsMap.Add(tdataRowNames[header], columnIndex);
+				if (columns[fieldIndex] >= 0)
+				{
+					throw new ArgumentException($"Column \"{header}\" is present more than once");
+				}
+
+				columns[fieldIndex] = columnIndex;
 			}
 		}
 
-		Debug.Assert(tdataRowNames.Count == fieldsMap.Count);
+		Debug.Assert(!columns.Contains(-1));
 
-		return fieldsMap;
+		return columns;
 	}
 
-	private static bool IsDataInRow(IExcelDataReader dataReader, IEnumerable<int> actualColumns)
-	{
-		foreach (var column in actualColumns)
-		{
-			if (dataReader.GetValue(column) != null)
-			{
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	private static TData ParseRow<TData>(IExcelDataReader dataReader, Dictionary<FieldInfo, int> fieldsMap, IFormatProvider formatProvider)
+	private static bool TryParseRow<TData>(IExcelDataReader dataReader, int[] columns, IFormatProvider formatProvider, out TData row)
 		where TData : new()
 	{
-		var data = new TData();
+		var fields = Map<TData>.Fields;
+		var hasData = false;
+		row = new TData();
 
-		foreach (var fieldKvp in fieldsMap)
+		for (var i = 0; i < columns.Length; i++)
 		{
-			var cellValue = dataReader.GetValue(fieldKvp.Value);
-
-			if (cellValue == null)
+			if (columns[i] < 0)
 			{
 				continue;
 			}
 
-			var value = cellValue.GetType() == fieldKvp.Key.FieldType
-				? cellValue
-				: ParseValue(fieldKvp.Key.FieldType, cellValue.ToString(), formatProvider);
+			var cell = dataReader.GetValue(columns[i]);
 
-			fieldKvp.Key.SetValue(data, value);
+			if (cell == null)
+			{
+				continue;
+			}
+
+			hasData = true;
+
+			if (cell is string { Length: 0 } && !fields[i].IsString)
+			{
+				continue;
+			}
+
+			fields[i].Set(ref row, cell, formatProvider);
 		}
 
-		return data;
+		return hasData;
 	}
 
-	private static object? ParseValue(Type fieldType, string? stringData, IFormatProvider formatProvider)
+	private delegate void Setter<T>(ref T row, object cell, IFormatProvider formatProvider);
+
+	private readonly record struct Field<T>(bool IsString, Setter<T> Set);
+
+	// Per-type cache: the mapped fields with a compiled setter each, built once on first use.
+	private static class Map<TData>
 	{
-		if (string.IsNullOrEmpty(stringData))
-		{
-			return default;
-		}
+		public static readonly Field<TData>[] Fields;
+		public static readonly Dictionary<string, int> Index = new();
 
-		if (PrimitiveTypesParseMethods.ContainsKey(fieldType))
+		static Map()
 		{
-			return PrimitiveTypesParseMethods[fieldType](stringData, formatProvider);
-		}
+			var fields = new List<Field<TData>>();
 
-		if (fieldType == typeof(bool) || fieldType == typeof(bool?))
-		{
-			return BoolTrueValues.Contains(stringData.ToLowerInvariant());
-		}
-
-		if (fieldType == typeof(char) || fieldType == typeof(char?))
-		{
-			return stringData[0];
-		}
-
-		if (fieldType == typeof(DateTime) || fieldType == typeof(DateTime?))
-		{
-			if (DateTime.TryParse(stringData, formatProvider, DateTimeStyles.None, out var dateTime))
+			foreach (var field in typeof(TData).GetFields())
 			{
-				return dateTime;
+				var rowName = field.GetCustomAttribute<ExcelRowNameAttribute>()?.ExcelRowName.PrepareString();
+
+				if (!string.IsNullOrEmpty(rowName))
+				{
+					Index.Add(rowName, fields.Count);
+					fields.Add(new Field<TData>(field.FieldType == typeof(string), CompileSetter<TData>(field)));
+				}
 			}
 
-			if (double.TryParse(stringData, out var oaDateTime))
-			{
-				return DateTime.FromOADate(oaDateTime);
-			}
-
-			throw new FormatException($"Value \"{stringData}\" is not recognized as a valid datetime");
+			Fields = [.. fields];
 		}
-
-		if (fieldType == typeof(DateOnly) || fieldType == typeof(DateOnly?))
-		{
-			if (DateTime.TryParse(stringData, formatProvider, DateTimeStyles.None, out var dateTime))
-			{
-				return DateOnly.FromDateTime(dateTime);
-			}
-
-			if (double.TryParse(stringData, NumberStyles.None, formatProvider, out var oaDateTime))
-			{
-				return DateOnly.FromDateTime(DateTime.FromOADate(oaDateTime));
-			}
-
-			throw new FormatException($"Value \"{stringData}\" is not recognized as a valid datetime");
-		}
-
-		throw new ArgumentException($"Value {stringData} cannot be casted to {fieldType.Name}", nameof(stringData));
 	}
 
-	private static readonly Dictionary<Type, Func<string, IFormatProvider, object>> PrimitiveTypesParseMethods = new()
+	private static Setter<TData> CompileSetter<TData>(FieldInfo field)
 	{
-		{ typeof(byte), (s, provider) => byte.Parse(s, provider) },
-		{ typeof(byte?), (s, provider) => byte.Parse(s, provider) },
-		{ typeof(sbyte), (s, provider) => sbyte.Parse(s, provider) },
-		{ typeof(sbyte?), (s, provider) => sbyte.Parse(s, provider) },
+		var row = Expression.Parameter(typeof(TData).MakeByRefType());
+		var cell = Expression.Parameter(typeof(object));
+		var formatProvider = Expression.Parameter(typeof(IFormatProvider));
 
-		{ typeof(short), (s, provider) => short.Parse(s, provider) },
-		{ typeof(short?), (s, provider) => short.Parse(s, provider) },
-		{ typeof(ushort), (s, provider) => ushort.Parse(s, provider) },
-		{ typeof(ushort?), (s, provider) => ushort.Parse(s, provider) },
+		var type = Nullable.GetUnderlyingType(field.FieldType) ?? field.FieldType;
+		var value = Expression.Call(Converter(type), cell, formatProvider);
 
-		{ typeof(int), (s, provider) => int.Parse(s, provider) },
-		{ typeof(int?), (s, provider) => int.Parse(s, provider) },
-		{ typeof(uint), (s, provider) => uint.Parse(s, provider) },
-		{ typeof(uint?), (s, provider) => uint.Parse(s, provider) },
+		return Expression.Lambda<Setter<TData>>(
+			Expression.Assign(Expression.Field(row, field), Expression.Convert(value, field.FieldType)),
+			row, cell, formatProvider).Compile();
+	}
 
-		{ typeof(long), (s, provider) => long.Parse(s, provider) },
-		{ typeof(long?), (s, provider) => long.Parse(s, provider) },
-		{ typeof(ulong), (s, provider) => ulong.Parse(s, provider) },
-		{ typeof(ulong?), (s, provider) => ulong.Parse(s, provider) },
+	// Finds ReadString/ReadBoolean/... by type name; everything else must be a number.
+	private static MethodInfo Converter(Type type)
+	{
+		const BindingFlags Flags = BindingFlags.Static | BindingFlags.NonPublic;
 
-		{ typeof(float), (s, provider) => float.Parse(s, provider) },
-		{ typeof(float?), (s, provider) => float.Parse(s, provider) },
-		{ typeof(double), (s, provider) => double.Parse(s, provider) },
-		{ typeof(double?), (s, provider) => double.Parse(s, provider) },
-		{ typeof(decimal), (s, provider) => decimal.Parse(s, provider) },
-		{ typeof(decimal?), (s, provider) => decimal.Parse(s, provider) },
+		return typeof(ExcelParser).GetMethod("Read" + type.Name, Flags)
+			?? (typeof(INumber<>).MakeGenericType(type).IsAssignableFrom(type)
+				? typeof(ExcelParser).GetMethod(nameof(ReadNumber), Flags)!.MakeGenericMethod(type)
+				: throw new ArgumentException($"Field type {type.Name} is not supported"));
+	}
 
-		{ typeof(TimeOnly), (s, provider) => TimeOnly.Parse(SplitBySpaceAndGetLast(s), provider) },
-		{ typeof(TimeOnly?), (s, provider) => TimeOnly.Parse(SplitBySpaceAndGetLast(s), provider) },
-		{ typeof(TimeSpan), (s, provider) => TimeSpan.Parse(SplitBySpaceAndGetLast(s), provider) },
-		{ typeof(TimeSpan?), (s, provider) => TimeSpan.Parse(SplitBySpaceAndGetLast(s), provider) },
+	internal static string ReadString(object cell, IFormatProvider formatProvider) =>
+		cell as string ?? Convert.ToString(cell, formatProvider)!;
+
+	internal static T ReadNumber<T>(object cell, IFormatProvider formatProvider) where T : INumber<T> => cell switch
+	{
+		T value => value,
+		double d when IsWholeNumber<T>.Value && !double.IsInteger(d) =>
+			throw new FormatException($"Value \"{d}\" is not a valid {typeof(T).Name}"),
+		double d => T.CreateChecked(d),
+		string s => T.Parse(s, formatProvider),
+		_ => T.Parse(Convert.ToString(cell, formatProvider)!, formatProvider)
 	};
 
-	private static ReadOnlySpan<char> SplitBySpaceAndGetLast(string source)
+	// Goes through the shortest round-trip text of the double: a direct conversion keeps double noise (31.1 -> 31.10000000000000142).
+	internal static decimal ReadDecimal(object cell, IFormatProvider formatProvider) => cell switch
 	{
-		for (int i = source.Length - 1; i >= 0; i--)
+		decimal m => m,
+		double d => FromDouble(d, formatProvider),
+		string s => decimal.Parse(s, formatProvider),
+		_ => decimal.Parse(Convert.ToString(cell, formatProvider)!, formatProvider)
+	};
+
+	private static decimal FromDouble(double d, IFormatProvider formatProvider)
+	{
+		Span<char> text = stackalloc char[32];
+		d.TryFormat(text, out var length, default, formatProvider);
+
+		return decimal.Parse(text[..length], NumberStyles.Float, formatProvider);
+	}
+
+	// True for integer types: 0.5 truncates to zero.
+	private static class IsWholeNumber<T> where T : INumber<T>
+	{
+		public static readonly bool Value = T.CreateTruncating(0.5) == T.Zero;
+	}
+
+	internal static bool ReadBoolean(object cell, IFormatProvider formatProvider) => cell switch
+	{
+		bool b => b,
+		double d => d == 1,
+		string s => BoolTrueValues.Contains(s),
+		_ => BoolTrueValues.Contains(Convert.ToString(cell, formatProvider)!)
+	};
+
+	internal static char ReadChar(object cell, IFormatProvider formatProvider) => cell switch
+	{
+		char c => c,
+		string s => s[0],
+		_ => Convert.ToString(cell, formatProvider)![0]
+	};
+
+	internal static DateTime ReadDateTime(object cell, IFormatProvider formatProvider)
+	{
+		switch (cell)
 		{
-			if (source[i] == ' ')
-			{
-				return source[(i + 1)..];
-			}
+			case DateTime dateTime:
+				return dateTime;
+			case double oaDate:
+				return DateTime.FromOADate(oaDate);
 		}
 
-		return source;
+		var s = Convert.ToString(cell, formatProvider)!;
+
+		if (DateTime.TryParse(s, formatProvider, DateTimeStyles.None, out var parsed))
+		{
+			return parsed;
+		}
+
+		if (double.TryParse(s, formatProvider, out var oaDateFromString))
+		{
+			return DateTime.FromOADate(oaDateFromString);
+		}
+
+		throw new FormatException($"Value \"{s}\" is not recognized as a valid datetime");
 	}
+
+	internal static DateOnly ReadDateOnly(object cell, IFormatProvider formatProvider) =>
+		DateOnly.FromDateTime(ReadDateTime(cell, formatProvider));
+
+	internal static TimeOnly ReadTimeOnly(object cell, IFormatProvider formatProvider) => cell is DateTime dateTime
+		? TimeOnly.FromDateTime(dateTime)
+		: TimeOnly.Parse(LastToken(Convert.ToString(cell, formatProvider)!), formatProvider);
+
+	internal static TimeSpan ReadTimeSpan(object cell, IFormatProvider formatProvider) => cell switch
+	{
+		TimeSpan t => t,
+		DateTime dateTime => dateTime.TimeOfDay,
+		_ => TimeSpan.Parse(LastToken(Convert.ToString(cell, formatProvider)!), formatProvider)
+	};
+
+	// "12/30/1899 11:16:00" -> "11:16:00"
+	private static ReadOnlySpan<char> LastToken(string s) => s.AsSpan(s.LastIndexOf(' ') + 1);
 }

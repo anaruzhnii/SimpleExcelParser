@@ -1,7 +1,5 @@
-﻿using System.Text;
-using BenchmarkDotNet.Attributes;
+﻿using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Engines;
-using ExcelDataReader;
 using SimpleExcelParser.TestBase;
 
 namespace SimpleExcelParser.Benchmark;
@@ -9,11 +7,6 @@ namespace SimpleExcelParser.Benchmark;
 [MemoryDiagnoser]
 public class BenchmarkClass
 {
-	private static readonly ExcelReaderConfiguration ExcelReaderConfiguration = new()
-	{
-		LeaveOpen = true
-	};
-
 	private const string testDataFilePath = "test-data.xlsx";
 	private MemoryStream? memoryStream;
 	private Stream? fileStream;
@@ -27,8 +20,6 @@ public class BenchmarkClass
 		fileStream = File.OpenRead(testDataFilePath);
 
 		fileStream.CopyTo(memoryStream);
-
-		Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 	}
 
 	[GlobalCleanup]
@@ -39,11 +30,11 @@ public class BenchmarkClass
 	}
 
 	[Benchmark]
-	public void ParseRowsByExcelDataReader()
+	public void ParseRows()
 	{
 		memoryStream!.Seek(0, SeekOrigin.Begin);
 
-		var rows = ExcelParser.Parse<TestDataRow>(memoryStream, "Sheet1", ExcelReaderConfiguration);
+		var rows = ExcelParser.Parse<TestDataRow>(memoryStream, "Sheet1");
 
 		rows.Consume(consumer);
 	}

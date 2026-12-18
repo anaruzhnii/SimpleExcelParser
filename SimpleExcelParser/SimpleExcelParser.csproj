@@ -10,8 +10,4 @@
     <InternalsVisibleTo Include="SimpleExcelParser.Tests" />
   </ItemGroup>
 
-  <ItemGroup>
-    <PackageReference Include="ExcelDataReader" Version="3.9.0" />
-  </ItemGroup>
-
 </Project>

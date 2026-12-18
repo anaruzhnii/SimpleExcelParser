@@ -5,7 +5,7 @@ using SimpleExcelParser.Benchmark;
 
 var benchmarkClass = new BenchmarkClass();
 benchmarkClass.GlobalSetup();
-benchmarkClass.ParseRowsByExcelDataReader();
+benchmarkClass.ParseRows();
 benchmarkClass.GlobalCleanup();
 
 #else
